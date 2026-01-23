@@ -239,8 +239,7 @@ class KernelBuilder:
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        SIMD-vectorized kernel implementation.
-        Processes VLEN (8) batch items at a time using vector instructions.
+        SIMD-vectorized kernel with 8 chunks, no flow ops, FMA, and pipelined emission.
         """
         tmp1 = self.alloc_scratch("tmp1")
         tmp2 = self.alloc_scratch("tmp2")
@@ -266,53 +265,35 @@ class KernelBuilder:
         two_const = self.scratch_const(2)
 
         self.add("flow", ("pause",))
-        self.add("debug", ("comment", "Starting vectorized loop"))
 
         body = []
 
-        # Allocate vector scratch registers (A set)
-        v_idx_a = self.alloc_scratch("v_idx_a", VLEN)
-        v_val_a = self.alloc_scratch("v_val_a", VLEN)
-        v_node_val_a = self.alloc_scratch("v_node_val_a", VLEN)
-        v_tmp1_a = self.alloc_scratch("v_tmp1_a", VLEN)
-        v_tmp2_a = self.alloc_scratch("v_tmp2_a", VLEN)
-        v_tmp3_a = self.alloc_scratch("v_tmp3_a", VLEN)
-        
-        # Allocate vector scratch registers (B set)
-        v_idx_b = self.alloc_scratch("v_idx_b", VLEN)
-        v_val_b = self.alloc_scratch("v_val_b", VLEN)
-        v_node_val_b = self.alloc_scratch("v_node_val_b", VLEN)
-        v_tmp1_b = self.alloc_scratch("v_tmp1_b", VLEN)
-        v_tmp2_b = self.alloc_scratch("v_tmp2_b", VLEN)
-        v_tmp3_b = self.alloc_scratch("v_tmp3_b", VLEN)
+        N_CHUNKS = 8
 
-        # Allocate vector scratch registers (C set)
-        v_idx_c = self.alloc_scratch("v_idx_c", VLEN)
-        v_val_c = self.alloc_scratch("v_val_c", VLEN)
-        v_node_val_c = self.alloc_scratch("v_node_val_c", VLEN)
-        v_tmp1_c = self.alloc_scratch("v_tmp1_c", VLEN)
-        v_tmp2_c = self.alloc_scratch("v_tmp2_c", VLEN)
-        v_tmp3_c = self.alloc_scratch("v_tmp3_c", VLEN)
+        # Allocate vector registers for each chunk
+        v_idx = []
+        v_val = []
+        v_node_val = []
+        v_tmp1_arr = []
+        v_tmp2_arr = []
+        for c in range(N_CHUNKS):
+            v_idx.append(self.alloc_scratch(f"v_idx_{c}", VLEN))
+            v_val.append(self.alloc_scratch(f"v_val_{c}", VLEN))
+            v_node_val.append(self.alloc_scratch(f"v_nv_{c}", VLEN))
+            v_tmp1_arr.append(self.alloc_scratch(f"v_t1_{c}", VLEN))
+            v_tmp2_arr.append(self.alloc_scratch(f"v_t2_{c}", VLEN))
 
-        # Allocate vector scratch registers (D set)
-        v_idx_d = self.alloc_scratch("v_idx_d", VLEN)
-        v_val_d = self.alloc_scratch("v_val_d", VLEN)
-        v_node_val_d = self.alloc_scratch("v_node_val_d", VLEN)
-        v_tmp1_d = self.alloc_scratch("v_tmp1_d", VLEN)
-        v_tmp2_d = self.alloc_scratch("v_tmp2_d", VLEN)
-        v_tmp3_d = self.alloc_scratch("v_tmp3_d", VLEN)
-        
         # Broadcast constants to vectors
         v_zero = self.alloc_scratch("v_zero", VLEN)
         v_one = self.alloc_scratch("v_one", VLEN)
         v_two = self.alloc_scratch("v_two", VLEN)
         v_n_nodes = self.alloc_scratch("v_n_nodes", VLEN)
-        
+
         body.append(("valu", ("vbroadcast", v_zero, zero_const)))
         body.append(("valu", ("vbroadcast", v_one, one_const)))
         body.append(("valu", ("vbroadcast", v_two, two_const)))
         body.append(("valu", ("vbroadcast", v_n_nodes, self.scratch["n_nodes"])))
-        
+
         # Pre-allocate hash constant vectors
         v_hash_consts = []
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
@@ -321,147 +302,126 @@ class KernelBuilder:
             body.append(("valu", ("vbroadcast", v_const1, self.scratch_const(val1))))
             body.append(("valu", ("vbroadcast", v_const3, self.scratch_const(val3))))
             v_hash_consts.append((v_const1, v_const3))
-        
-        # Scalar addresses for load/store reuse
-        indices_addr_a = self.alloc_scratch("indices_addr_a")
-        values_addr_a = self.alloc_scratch("values_addr_a")
-        indices_addr_b = self.alloc_scratch("indices_addr_b")
-        values_addr_b = self.alloc_scratch("values_addr_b")
-        indices_addr_c = self.alloc_scratch("indices_addr_c")
-        values_addr_c = self.alloc_scratch("values_addr_c")
-        indices_addr_d = self.alloc_scratch("indices_addr_d")
-        values_addr_d = self.alloc_scratch("values_addr_d")
-        
-        # Pre-allocate per-element addresses for tree lookup
-        elem_addrs_a = [self.alloc_scratch(f"elem_addr_a_{j}") for j in range(VLEN)]
-        elem_addrs_b = [self.alloc_scratch(f"elem_addr_b_{j}") for j in range(VLEN)]
-        elem_addrs_c = [self.alloc_scratch(f"elem_addr_c_{j}") for j in range(VLEN)]
-        elem_addrs_d = [self.alloc_scratch(f"elem_addr_d_{j}") for j in range(VLEN)]
-        
-        vlen_const = self.scratch_const(VLEN)
-        vlen2_const = self.scratch_const(2*VLEN)
-        vlen3_const = self.scratch_const(3*VLEN)
-        
-        vlen_const = self.scratch_const(VLEN)
-        vlen2_const = self.scratch_const(2*VLEN)
-        vlen3_const = self.scratch_const(3*VLEN)
-        
-        # Outer Loop: Process batch in chunks of 4*VLEN (32 items)
-        for i in range(0, batch_size, 4 * VLEN):
-            # --- LOAD PHASE (A, B, C, D) - ONCE PER CHUNK ---
+
+        # Scalar addresses for load/store
+        indices_addrs = [self.alloc_scratch(f"idx_addr_{c}") for c in range(N_CHUNKS)]
+        values_addrs = [self.alloc_scratch(f"val_addr_{c}") for c in range(N_CHUNKS)]
+
+        # Per-element addresses for tree lookup
+        elem_addrs = [[self.alloc_scratch(f"ea_{c}_{j}") for j in range(VLEN)] for c in range(N_CHUNKS)]
+
+        # VLEN offset constants
+        vlen_consts = [self.scratch_const(k * VLEN) for k in range(N_CHUNKS)]
+
+        # Outer Loop: Process batch in chunks of N_CHUNKS*VLEN (64 items)
+        for i in range(0, batch_size, N_CHUNKS * VLEN):
             i_const = self.scratch_const(i)
-            
-            # Chunk A addresses
-            body.append(("alu", ("+", indices_addr_a, self.scratch["inp_indices_p"], i_const)))
-            body.append(("alu", ("+", values_addr_a, self.scratch["inp_values_p"], i_const)))
-            
-            # Chunk B addresses (i + VLEN)
-            body.append(("alu", ("+", indices_addr_b, indices_addr_a, vlen_const)))
-            body.append(("alu", ("+", values_addr_b, values_addr_a, vlen_const)))
 
-            # Chunk C addresses (i + 2*VLEN)
-            body.append(("alu", ("+", indices_addr_c, indices_addr_a, vlen2_const)))
-            body.append(("alu", ("+", values_addr_c, values_addr_a, vlen2_const)))
+            # Compute chunk addresses
+            body.append(("alu", ("+", indices_addrs[0], self.scratch["inp_indices_p"], i_const)))
+            body.append(("alu", ("+", values_addrs[0], self.scratch["inp_values_p"], i_const)))
+            for c in range(1, N_CHUNKS):
+                body.append(("alu", ("+", indices_addrs[c], indices_addrs[0], vlen_consts[c])))
+                body.append(("alu", ("+", values_addrs[c], values_addrs[0], vlen_consts[c])))
 
-            # Chunk D addresses (i + 3*VLEN)
-            body.append(("alu", ("+", indices_addr_d, indices_addr_a, vlen3_const)))
-            body.append(("alu", ("+", values_addr_d, values_addr_a, vlen3_const)))
-            
-            # Load indices
-            body.append(("load", ("vload", v_idx_a, indices_addr_a)))
-            body.append(("load", ("vload", v_idx_b, indices_addr_b)))
-            body.append(("load", ("vload", v_idx_c, indices_addr_c)))
-            body.append(("load", ("vload", v_idx_d, indices_addr_d)))
-            
-            # Load values
-            body.append(("load", ("vload", v_val_a, values_addr_a)))
-            body.append(("load", ("vload", v_val_b, values_addr_b)))
-            body.append(("load", ("vload", v_val_c, values_addr_c)))
-            body.append(("load", ("vload", v_val_d, values_addr_d)))
-        
-            # Inner Loop: Process all 16 rounds keeping idx/val in registers
-            for round in range(rounds):
-                # --- LOAD TREE NODES for A, B, C, D ---
-                # Calculate addresses
-                for j in range(VLEN):
-                    body.append(("alu", ("+", elem_addrs_a[j], self.scratch["forest_values_p"], v_idx_a + j)))
-                for j in range(VLEN):
-                    body.append(("alu", ("+", elem_addrs_b[j], self.scratch["forest_values_p"], v_idx_b + j)))
-                for j in range(VLEN):
-                    body.append(("alu", ("+", elem_addrs_c[j], self.scratch["forest_values_p"], v_idx_c + j)))
-                for j in range(VLEN):
-                    body.append(("alu", ("+", elem_addrs_d[j], self.scratch["forest_values_p"], v_idx_d + j)))
+            # Load indices and values
+            for c in range(N_CHUNKS):
+                body.append(("load", ("vload", v_idx[c], indices_addrs[c])))
+            for c in range(N_CHUNKS):
+                body.append(("load", ("vload", v_val[c], values_addrs[c])))
 
-                # Load tree values
-                for j in range(VLEN):
-                    body.append(("load", ("load", v_node_val_a + j, elem_addrs_a[j])))
-                for j in range(VLEN):
-                    body.append(("load", ("load", v_node_val_b + j, elem_addrs_b[j])))
-                for j in range(VLEN):
-                    body.append(("load", ("load", v_node_val_c + j, elem_addrs_c[j])))
-                for j in range(VLEN):
-                    body.append(("load", ("load", v_node_val_d + j, elem_addrs_d[j])))
+            # Inner Loop: 16 rounds
+            for rnd in range(rounds):
+                HALF = N_CHUNKS // 2  # 4
 
-                # --- XOR for A, B, C, D ---
-                body.append(("valu", ("^", v_val_a, v_val_a, v_node_val_a)))
-                body.append(("valu", ("^", v_val_b, v_val_b, v_node_val_b)))
-                body.append(("valu", ("^", v_val_c, v_val_c, v_node_val_c)))
-                body.append(("valu", ("^", v_val_d, v_val_d, v_node_val_d)))
+                # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
+                for c in range(N_CHUNKS):
+                    for j in range(VLEN):
+                        body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
 
-                # --- HASH for A, B, C, D (interleaved) ---
-                body.extend(self.build_multi_vhash([
-                    (v_val_a, v_tmp1_a, v_tmp2_a),
-                    (v_val_b, v_tmp1_b, v_tmp2_b),
-                    (v_val_c, v_tmp1_c, v_tmp2_c),
-                    (v_val_d, v_tmp1_d, v_tmp2_d)
-                ], v_hash_consts))
+                # --- LOADS GROUP 1 with per-chunk XOR interleaved ---
+                # Emit loads per chunk, XOR immediately after each chunk's loads
+                # Scheduler packs XOR_c with loads_(c+1) since no dep conflict
+                for c in range(HALF):
+                    for j in range(VLEN):
+                        body.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                    # XOR this chunk right after its loads
+                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                # --- UPDATE INDICES for A, B, C, D ---
-                # Update Index A
-                body.append(("valu", ("%", v_tmp1_a, v_val_a, v_two)))
-                body.append(("valu", ("==", v_tmp1_a, v_tmp1_a, v_zero)))
-                body.append(("flow", ("vselect", v_tmp3_a, v_tmp1_a, v_one, v_two)))
-                body.append(("valu", ("*", v_idx_a, v_idx_a, v_two)))
-                body.append(("valu", ("+", v_idx_a, v_idx_a, v_tmp3_a)))
-                # Update Index B
-                body.append(("valu", ("%", v_tmp1_b, v_val_b, v_two)))
-                body.append(("valu", ("==", v_tmp1_b, v_tmp1_b, v_zero)))
-                body.append(("flow", ("vselect", v_tmp3_b, v_tmp1_b, v_one, v_two)))
-                body.append(("valu", ("*", v_idx_b, v_idx_b, v_two)))
-                body.append(("valu", ("+", v_idx_b, v_idx_b, v_tmp3_b)))
-                # Update Index C
-                body.append(("valu", ("%", v_tmp1_c, v_val_c, v_two)))
-                body.append(("valu", ("==", v_tmp1_c, v_tmp1_c, v_zero)))
-                body.append(("flow", ("vselect", v_tmp3_c, v_tmp1_c, v_one, v_two)))
-                body.append(("valu", ("*", v_idx_c, v_idx_c, v_two)))
-                body.append(("valu", ("+", v_idx_c, v_idx_c, v_tmp3_c)))
-                # Update Index D
-                body.append(("valu", ("%", v_tmp1_d, v_val_d, v_two)))
-                body.append(("valu", ("==", v_tmp1_d, v_tmp1_d, v_zero)))
-                body.append(("flow", ("vselect", v_tmp3_d, v_tmp1_d, v_one, v_two)))
-                body.append(("valu", ("*", v_idx_d, v_idx_d, v_two)))
-                body.append(("valu", ("+", v_idx_d, v_idx_d, v_tmp3_d)))
+                # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
+                load_ops_g2 = []
+                for c in range(HALF, N_CHUNKS):
+                    for j in range(VLEN):
+                        load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
 
-                # --- WRAP AROUND for A, B, C, D ---
-                body.append(("valu", ("<", v_tmp1_a, v_idx_a, v_n_nodes)))
-                body.append(("flow", ("vselect", v_idx_a, v_tmp1_a, v_idx_a, v_zero)))
-                body.append(("valu", ("<", v_tmp1_b, v_idx_b, v_n_nodes)))
-                body.append(("flow", ("vselect", v_idx_b, v_tmp1_b, v_idx_b, v_zero)))
-                body.append(("valu", ("<", v_tmp1_c, v_idx_c, v_n_nodes)))
-                body.append(("flow", ("vselect", v_idx_c, v_tmp1_c, v_idx_c, v_zero)))
-                body.append(("valu", ("<", v_tmp1_d, v_idx_d, v_n_nodes)))
-                body.append(("flow", ("vselect", v_idx_d, v_tmp1_d, v_idx_d, v_zero)))
-            
-            # --- STORE PHASE (A, B, C, D) - ONCE PER CHUNK ---
-            body.append(("store", ("vstore", indices_addr_a, v_idx_a)))
-            body.append(("store", ("vstore", indices_addr_b, v_idx_b)))
-            body.append(("store", ("vstore", indices_addr_c, v_idx_c)))
-            body.append(("store", ("vstore", indices_addr_d, v_idx_d)))
-            
-            body.append(("store", ("vstore", values_addr_a, v_val_a)))
-            body.append(("store", ("vstore", values_addr_b, v_val_b)))
-            body.append(("store", ("vstore", values_addr_c, v_val_c)))
-            body.append(("store", ("vstore", values_addr_d, v_val_d)))
+                li = 0
+                for stage in range(6):
+                    v_c1, v_c3 = v_hash_consts[stage]
+                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                    # Phase 1: first 6 VALU ops
+                    for c in range(min(3, HALF)):
+                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                    # 2 loads
+                    for _ in range(2):
+                        if li < len(load_ops_g2):
+                            body.append(load_ops_g2[li])
+                            li += 1
+                    # Remaining phase 1
+                    for c in range(min(3, HALF), HALF):
+                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                    # 2 loads
+                    for _ in range(2):
+                        if li < len(load_ops_g2):
+                            body.append(load_ops_g2[li])
+                            li += 1
+                    # Phase 2
+                    for c in range(HALF):
+                        body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                    # 2 loads
+                    for _ in range(2):
+                        if li < len(load_ops_g2):
+                            body.append(load_ops_g2[li])
+                            li += 1
+                while li < len(load_ops_g2):
+                    body.append(load_ops_g2[li])
+                    li += 1
+
+                # --- XOR GROUP 2 + Hash group 2 interleaved with per-chunk XOR ---
+                # XOR each chunk then immediately start hash
+                for c in range(HALF, N_CHUNKS):
+                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                # --- HASH GROUP 2 (chunks 4-7, interleaved) ---
+                for stage in range(6):
+                    v_c1, v_c3 = v_hash_consts[stage]
+                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                    for c in range(HALF, N_CHUNKS):
+                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                    for c in range(HALF, N_CHUNKS):
+                        body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+
+                # --- INDEX UPDATE ---
+                for c in range(N_CHUNKS):
+                    body.append(("valu", ("&", v_tmp1_arr[c], v_val[c], v_one)))
+                for c in range(N_CHUNKS):
+                    body.append(("valu", ("+", v_tmp1_arr[c], v_tmp1_arr[c], v_one)))
+                for c in range(N_CHUNKS):
+                    body.append(("valu", ("multiply_add", v_idx[c], v_idx[c], v_two, v_tmp1_arr[c])))
+
+                # --- WRAP AROUND ---
+                for c in range(N_CHUNKS):
+                    body.append(("valu", ("<", v_tmp1_arr[c], v_idx[c], v_n_nodes)))
+                for c in range(N_CHUNKS):
+                    body.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
+
+            # --- STORE PHASE ---
+            for c in range(N_CHUNKS):
+                body.append(("store", ("vstore", indices_addrs[c], v_idx[c])))
+            for c in range(N_CHUNKS):
+                body.append(("store", ("vstore", values_addrs[c], v_val[c])))
 
         body_instrs = self.build_packed(body)
         self.instrs.extend(body_instrs)
