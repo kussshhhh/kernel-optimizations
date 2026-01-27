@@ -307,6 +307,10 @@ class KernelBuilder:
         indices_addrs = [self.alloc_scratch(f"idx_addr_{c}") for c in range(N_CHUNKS)]
         values_addrs = [self.alloc_scratch(f"val_addr_{c}") for c in range(N_CHUNKS)]
 
+        # For round 0 optimization (all items start at index 0)
+        tree_root_addr = self.alloc_scratch("tree_root_addr")
+        tree_root_val = self.alloc_scratch("tree_root_val")
+
         # Per-element addresses for tree lookup
         elem_addrs = [[self.alloc_scratch(f"ea_{c}_{j}") for j in range(VLEN)] for c in range(N_CHUNKS)]
 
@@ -334,76 +338,91 @@ class KernelBuilder:
             for rnd in range(rounds):
                 HALF = N_CHUNKS // 2  # 4
 
-                # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
-                for c in range(N_CHUNKS):
-                    for j in range(VLEN):
-                        body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
+                if rnd == 0:
+                    # --- ROUND 0 OPTIMIZATION ---
+                    # All items start at index 0, so all read tree[0]
+                    # Load once and broadcast instead of 64 separate loads
+                    body.append(("alu", ("+", tree_root_addr, self.scratch["forest_values_p"], zero_const)))
+                    body.append(("load", ("load", tree_root_val, tree_root_addr)))
 
-                # --- LOADS GROUP 1 with per-chunk XOR interleaved ---
-                # Emit loads per chunk, XOR immediately after each chunk's loads
-                # Scheduler packs XOR_c with loads_(c+1) since no dep conflict
-                for c in range(HALF):
-                    for j in range(VLEN):
-                        body.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
-                    # XOR this chunk right after its loads
-                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+                    # Broadcast to all chunks and XOR
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("vbroadcast", v_node_val[c], tree_root_val)))
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
-                load_ops_g2 = []
-                for c in range(HALF, N_CHUNKS):
-                    for j in range(VLEN):
-                        load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                    # Hash all chunks (simple, no interleaved loads needed)
+                    for stage in range(6):
+                        v_c1, v_c3 = v_hash_consts[stage]
+                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                        for c in range(N_CHUNKS):
+                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for c in range(N_CHUNKS):
+                            body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
 
-                li = 0
-                for stage in range(6):
-                    v_c1, v_c3 = v_hash_consts[stage]
-                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                    # Phase 1: first 6 VALU ops
-                    for c in range(min(3, HALF)):
-                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                    # 2 loads
-                    for _ in range(2):
-                        if li < len(load_ops_g2):
-                            body.append(load_ops_g2[li])
-                            li += 1
-                    # Remaining phase 1
-                    for c in range(min(3, HALF), HALF):
-                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                    # 2 loads
-                    for _ in range(2):
-                        if li < len(load_ops_g2):
-                            body.append(load_ops_g2[li])
-                            li += 1
-                    # Phase 2
+                else:
+                    # --- ROUNDS 1-15: Normal path with 64 loads ---
+                    # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
+                    for c in range(N_CHUNKS):
+                        for j in range(VLEN):
+                            body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
+
+                    # --- LOADS GROUP 1 with per-chunk XOR interleaved ---
                     for c in range(HALF):
-                        body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
-                    # 2 loads
-                    for _ in range(2):
-                        if li < len(load_ops_g2):
-                            body.append(load_ops_g2[li])
-                            li += 1
-                while li < len(load_ops_g2):
-                    body.append(load_ops_g2[li])
-                    li += 1
+                        for j in range(VLEN):
+                            body.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                        body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                # --- XOR GROUP 2 + Hash group 2 interleaved with per-chunk XOR ---
-                # XOR each chunk then immediately start hash
-                for c in range(HALF, N_CHUNKS):
-                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
-
-                # --- HASH GROUP 2 (chunks 4-7, interleaved) ---
-                for stage in range(6):
-                    v_c1, v_c3 = v_hash_consts[stage]
-                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                    # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
+                    load_ops_g2 = []
                     for c in range(HALF, N_CHUNKS):
-                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                    for c in range(HALF, N_CHUNKS):
-                        body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                        for j in range(VLEN):
+                            load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
 
-                # --- INDEX UPDATE ---
+                    li = 0
+                    for stage in range(6):
+                        v_c1, v_c3 = v_hash_consts[stage]
+                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                        for c in range(min(3, HALF)):
+                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for _ in range(2):
+                            if li < len(load_ops_g2):
+                                body.append(load_ops_g2[li])
+                                li += 1
+                        for c in range(min(3, HALF), HALF):
+                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for _ in range(2):
+                            if li < len(load_ops_g2):
+                                body.append(load_ops_g2[li])
+                                li += 1
+                        for c in range(HALF):
+                            body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                        for _ in range(2):
+                            if li < len(load_ops_g2):
+                                body.append(load_ops_g2[li])
+                                li += 1
+                    while li < len(load_ops_g2):
+                        body.append(load_ops_g2[li])
+                        li += 1
+
+                    # --- XOR GROUP 2 ---
+                    for c in range(HALF, N_CHUNKS):
+                        body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                    # --- HASH GROUP 2 (chunks 4-7) ---
+                    for stage in range(6):
+                        v_c1, v_c3 = v_hash_consts[stage]
+                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                        for c in range(HALF, N_CHUNKS):
+                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for c in range(HALF, N_CHUNKS):
+                            body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+
+                # --- INDEX UPDATE (same for all rounds) ---
                 for c in range(N_CHUNKS):
                     body.append(("valu", ("&", v_tmp1_arr[c], v_val[c], v_one)))
                 for c in range(N_CHUNKS):
@@ -411,7 +430,7 @@ class KernelBuilder:
                 for c in range(N_CHUNKS):
                     body.append(("valu", ("multiply_add", v_idx[c], v_idx[c], v_two, v_tmp1_arr[c])))
 
-                # --- WRAP AROUND ---
+                # --- WRAP AROUND (same for all rounds) ---
                 for c in range(N_CHUNKS):
                     body.append(("valu", ("<", v_tmp1_arr[c], v_idx[c], v_n_nodes)))
                 for c in range(N_CHUNKS):
