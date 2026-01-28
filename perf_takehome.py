@@ -268,7 +268,7 @@ class KernelBuilder:
 
         body = []
 
-        N_CHUNKS = 8
+        N_CHUNKS = 16  # 16 chunks = 128 items per outer loop, 4 groups of 4
 
         # Allocate vector registers for each chunk
         v_idx = []
@@ -335,7 +335,11 @@ class KernelBuilder:
 
             # Inner Loop: 16 rounds
             for rnd in range(rounds):
-                HALF = N_CHUNKS // 2  # 4
+                QUARTER = N_CHUNKS // 4  # 4 chunks per group
+                G1 = range(0, QUARTER)
+                G2 = range(QUARTER, 2*QUARTER)
+                G3 = range(2*QUARTER, 3*QUARTER)
+                G4 = range(3*QUARTER, N_CHUNKS)
 
                 if rnd == 0:
                     # === ROUND 0 OPTIMIZATION ===
@@ -361,63 +365,69 @@ class KernelBuilder:
                             body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
 
                 else:
-                    # === ROUNDS 1-15: Full interleaving ===
+                    # === ROUNDS 1-15: 4-group pipelining ===
+                    # G1 hash || G2 loads, G2 hash || G3 loads, G3 hash || G4 loads, G4 hash
 
-                    # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
+                    def make_loads(group):
+                        ops = []
+                        for c in group:
+                            for j in range(VLEN):
+                                ops.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                        return ops
+
+                    def make_hash(group):
+                        ops = []
+                        for stage in range(6):
+                            v_c1, v_c3 = v_hash_consts[stage]
+                            op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                            for c in group:
+                                ops.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                                ops.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                            for c in group:
+                                ops.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                        return ops
+
+                    def interleave(loads, valus):
+                        result = []
+                        li, vi = 0, 0
+                        while li < len(loads) or vi < len(valus):
+                            for _ in range(2):
+                                if li < len(loads):
+                                    result.append(loads[li])
+                                    li += 1
+                            for _ in range(6):
+                                if vi < len(valus):
+                                    result.append(valus[vi])
+                                    vi += 1
+                        return result
+
+                    # --- ALL ADDRESS CALCS ---
                     for c in range(N_CHUNKS):
                         for j in range(VLEN):
                             body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
 
-                    # --- LOADS GROUP 1 with per-chunk XOR interleaved ---
-                    for c in range(HALF):
-                        for j in range(VLEN):
-                            body.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                    # --- G1: loads + XOR ---
+                    body.extend(make_loads(G1))
+                    for c in G1:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
-                    # Fine-grained interleaving: emit LOAD LOAD VALU VALU VALU VALU VALU VALU pattern
-                    load_ops_g2 = []
-                    for c in range(HALF, N_CHUNKS):
-                        for j in range(VLEN):
-                            load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
-
-                    hash_ops_g1 = []
-                    for stage in range(6):
-                        v_c1, v_c3 = v_hash_consts[stage]
-                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                        for c in range(HALF):
-                            hash_ops_g1.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                            hash_ops_g1.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                        for c in range(HALF):
-                            hash_ops_g1.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
-
-                    # Interleave: 2 loads + 6 valus per "cycle" to fill both engines
-                    li, hi = 0, 0
-                    while li < len(load_ops_g2) or hi < len(hash_ops_g1):
-                        # Emit 2 loads
-                        for _ in range(2):
-                            if li < len(load_ops_g2):
-                                body.append(load_ops_g2[li])
-                                li += 1
-                        # Emit 6 hash ops
-                        for _ in range(6):
-                            if hi < len(hash_ops_g1):
-                                body.append(hash_ops_g1[hi])
-                                hi += 1
-
-                    # --- XOR GROUP 2 ---
-                    for c in range(HALF, N_CHUNKS):
+                    # --- G1 hash || G2 loads, then G2 XOR ---
+                    body.extend(interleave(make_loads(G2), make_hash(G1)))
+                    for c in G2:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- HASH GROUP 2 (chunks 4-7) ---
-                    for stage in range(6):
-                        v_c1, v_c3 = v_hash_consts[stage]
-                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                        for c in range(HALF, N_CHUNKS):
-                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                        for c in range(HALF, N_CHUNKS):
-                            body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                    # --- G2 hash || G3 loads, then G3 XOR ---
+                    body.extend(interleave(make_loads(G3), make_hash(G2)))
+                    for c in G3:
+                        body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                    # --- G3 hash || G4 loads, then G4 XOR ---
+                    body.extend(interleave(make_loads(G4), make_hash(G3)))
+                    for c in G4:
+                        body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                    # --- G4 hash (no more loads to overlap) ---
+                    body.extend(make_hash(G4))
 
                 # --- INDEX UPDATE (same for all rounds) ---
                 for c in range(N_CHUNKS):
