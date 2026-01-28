@@ -339,7 +339,7 @@ class KernelBuilder:
                 HALF = N_CHUNKS // 2  # 4
 
                 if rnd == 0:
-                    # --- ROUND 0 OPTIMIZATION ---
+                    # === ROUND 0 OPTIMIZATION ===
                     # All items start at index 0, so all read tree[0]
                     # Load once and broadcast instead of 64 separate loads
                     body.append(("alu", ("+", tree_root_addr, self.scratch["forest_values_p"], zero_const)))
@@ -351,7 +351,7 @@ class KernelBuilder:
                     for c in range(N_CHUNKS):
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # Hash all chunks (simple, no interleaved loads needed)
+                    # Hash all chunks
                     for stage in range(6):
                         v_c1, v_c3 = v_hash_consts[stage]
                         op1, val1, op2, op3, val3 = HASH_STAGES[stage]
@@ -362,7 +362,8 @@ class KernelBuilder:
                             body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
 
                 else:
-                    # --- ROUNDS 1-15: Normal path with 64 loads ---
+                    # === ROUNDS 1-15: Full interleaving ===
+
                     # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
                     for c in range(N_CHUNKS):
                         for j in range(VLEN):
@@ -375,38 +376,35 @@ class KernelBuilder:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
                     # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
+                    # Fine-grained interleaving: emit LOAD LOAD VALU VALU VALU VALU VALU VALU pattern
                     load_ops_g2 = []
                     for c in range(HALF, N_CHUNKS):
                         for j in range(VLEN):
                             load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
 
-                    li = 0
+                    hash_ops_g1 = []
                     for stage in range(6):
                         v_c1, v_c3 = v_hash_consts[stage]
                         op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                        for c in range(min(3, HALF)):
-                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                        for _ in range(2):
-                            if li < len(load_ops_g2):
-                                body.append(load_ops_g2[li])
-                                li += 1
-                        for c in range(min(3, HALF), HALF):
-                            body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                            body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                        for _ in range(2):
-                            if li < len(load_ops_g2):
-                                body.append(load_ops_g2[li])
-                                li += 1
                         for c in range(HALF):
-                            body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                            hash_ops_g1.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            hash_ops_g1.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for c in range(HALF):
+                            hash_ops_g1.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+
+                    # Interleave: 2 loads + 6 valus per "cycle" to fill both engines
+                    li, hi = 0, 0
+                    while li < len(load_ops_g2) or hi < len(hash_ops_g1):
+                        # Emit 2 loads
                         for _ in range(2):
                             if li < len(load_ops_g2):
                                 body.append(load_ops_g2[li])
                                 li += 1
-                    while li < len(load_ops_g2):
-                        body.append(load_ops_g2[li])
-                        li += 1
+                        # Emit 6 hash ops
+                        for _ in range(6):
+                            if hi < len(hash_ops_g1):
+                                body.append(hash_ops_g1[hi])
+                                hi += 1
 
                     # --- XOR GROUP 2 ---
                     for c in range(HALF, N_CHUNKS):
