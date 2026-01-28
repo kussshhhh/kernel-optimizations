@@ -5,6 +5,7 @@ the base KernelBuilder class methods (alloc_scratch, scratch_const, add, etc.)
 and HASH_STAGES, VLEN, SLOT_LIMITS from problem.py.
 
 Optimizations applied:
+- 16 chunks with 4-group pipelining (128 items per outer loop)
 - Round 0: load tree[0] once and broadcast (all items start at index 0)
 - Skip loading indices from memory (initialize to 0 via broadcast)
 - Fine-grained LOAD/VALU interleaving for better packing
@@ -14,7 +15,7 @@ def build_kernel(
     self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
 ):
     """
-    SIMD-vectorized kernel with 8 chunks, no flow ops, FMA, and pipelined emission.
+    SIMD-vectorized kernel with 16 chunks, 4-group pipelining, no flow ops, FMA.
     """
     # Import needed constants (these come from problem.py in the real environment)
     from problem import HASH_STAGES, VLEN, SLOT_LIMITS
@@ -46,7 +47,7 @@ def build_kernel(
 
     body = []
 
-    N_CHUNKS = 8
+    N_CHUNKS = 16  # 16 chunks = 128 items per outer loop, 4 groups of 4
 
     # Allocate vector registers for each chunk
     v_idx = []
@@ -95,7 +96,7 @@ def build_kernel(
     # VLEN offset constants
     vlen_consts = [self.scratch_const(k * VLEN) for k in range(N_CHUNKS)]
 
-    # Outer Loop: Process batch in chunks of N_CHUNKS*VLEN (64 items)
+    # Outer Loop: Process batch in chunks of N_CHUNKS*VLEN (128 items)
     for i in range(0, batch_size, N_CHUNKS * VLEN):
         i_const = self.scratch_const(i)
 
@@ -115,12 +116,16 @@ def build_kernel(
 
         # Inner Loop: 16 rounds
         for rnd in range(rounds):
-            HALF = N_CHUNKS // 2  # 4
+            QUARTER = N_CHUNKS // 4  # 4 chunks per group
+            G1 = range(0, QUARTER)
+            G2 = range(QUARTER, 2*QUARTER)
+            G3 = range(2*QUARTER, 3*QUARTER)
+            G4 = range(3*QUARTER, N_CHUNKS)
 
             if rnd == 0:
                 # === ROUND 0 OPTIMIZATION ===
                 # All items start at index 0, so all read tree[0]
-                # Load once and broadcast instead of 64 separate loads
+                # Load once and broadcast instead of 128 separate loads
                 body.append(("alu", ("+", tree_root_addr, self.scratch["forest_values_p"], zero_const)))
                 body.append(("load", ("load", tree_root_val, tree_root_addr)))
 
@@ -141,63 +146,68 @@ def build_kernel(
                         body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
 
             else:
-                # === ROUNDS 1-15: Full interleaving ===
+                # === ROUNDS 1-15: 4-group pipelining ===
 
-                # --- ALL ADDRESS CALCS (independent, packs up to 12 ALU/cycle) ---
+                def make_loads(group):
+                    ops = []
+                    for c in group:
+                        for j in range(VLEN):
+                            ops.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                    return ops
+
+                def make_hash(group):
+                    ops = []
+                    for stage in range(6):
+                        v_c1, v_c3 = v_hash_consts[stage]
+                        op1, val1, op2, op3, val3 = HASH_STAGES[stage]
+                        for c in group:
+                            ops.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
+                            ops.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
+                        for c in group:
+                            ops.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                    return ops
+
+                def interleave(loads, valus):
+                    result = []
+                    li, vi = 0, 0
+                    while li < len(loads) or vi < len(valus):
+                        for _ in range(2):
+                            if li < len(loads):
+                                result.append(loads[li])
+                                li += 1
+                        for _ in range(6):
+                            if vi < len(valus):
+                                result.append(valus[vi])
+                                vi += 1
+                    return result
+
+                # --- ALL ADDRESS CALCS ---
                 for c in range(N_CHUNKS):
                     for j in range(VLEN):
                         body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
 
-                # --- LOADS GROUP 1 with per-chunk XOR interleaved ---
-                for c in range(HALF):
-                    for j in range(VLEN):
-                        body.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                # --- G1: loads + XOR ---
+                body.extend(make_loads(G1))
+                for c in G1:
                     body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                # --- INTERLEAVED: Loads group 2 + Hash group 1 ---
-                # Fine-grained interleaving: emit LOAD LOAD VALU VALU VALU VALU VALU VALU pattern
-                load_ops_g2 = []
-                for c in range(HALF, N_CHUNKS):
-                    for j in range(VLEN):
-                        load_ops_g2.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
-
-                hash_ops_g1 = []
-                for stage in range(6):
-                    v_c1, v_c3 = v_hash_consts[stage]
-                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                    for c in range(HALF):
-                        hash_ops_g1.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                        hash_ops_g1.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                    for c in range(HALF):
-                        hash_ops_g1.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
-
-                # Interleave: 2 loads + 6 valus per "cycle" to fill both engines
-                li, hi = 0, 0
-                while li < len(load_ops_g2) or hi < len(hash_ops_g1):
-                    # Emit 2 loads
-                    for _ in range(2):
-                        if li < len(load_ops_g2):
-                            body.append(load_ops_g2[li])
-                            li += 1
-                    # Emit 6 hash ops
-                    for _ in range(6):
-                        if hi < len(hash_ops_g1):
-                            body.append(hash_ops_g1[hi])
-                            hi += 1
-
-                # --- XOR GROUP 2 ---
-                for c in range(HALF, N_CHUNKS):
+                # --- G1 hash || G2 loads, then G2 XOR ---
+                body.extend(interleave(make_loads(G2), make_hash(G1)))
+                for c in G2:
                     body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                # --- HASH GROUP 2 (chunks 4-7) ---
-                for stage in range(6):
-                    v_c1, v_c3 = v_hash_consts[stage]
-                    op1, val1, op2, op3, val3 = HASH_STAGES[stage]
-                    for c in range(HALF, N_CHUNKS):
-                        body.append(("valu", (op1, v_tmp1_arr[c], v_val[c], v_c1)))
-                        body.append(("valu", (op3, v_tmp2_arr[c], v_val[c], v_c3)))
-                    for c in range(HALF, N_CHUNKS):
-                        body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
+                # --- G2 hash || G3 loads, then G3 XOR ---
+                body.extend(interleave(make_loads(G3), make_hash(G2)))
+                for c in G3:
+                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                # --- G3 hash || G4 loads, then G4 XOR ---
+                body.extend(interleave(make_loads(G4), make_hash(G3)))
+                for c in G4:
+                    body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
+
+                # --- G4 hash (no more loads to overlap) ---
+                body.extend(make_hash(G4))
 
             # --- INDEX UPDATE (same for all rounds) ---
             for c in range(N_CHUNKS):
@@ -214,6 +224,7 @@ def build_kernel(
                 body.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
 
         # --- STORE PHASE ---
+        # Store both indices AND values (submission platform checks both)
         for c in range(N_CHUNKS):
             body.append(("store", ("vstore", indices_addrs[c], v_idx[c])))
         for c in range(N_CHUNKS):

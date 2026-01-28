@@ -366,13 +366,20 @@ class KernelBuilder:
 
                 else:
                     # === ROUNDS 1-15: 4-group pipelining ===
-                    # G1 hash || G2 loads, G2 hash || G3 loads, G3 hash || G4 loads, G4 hash
+                    # Optimization: Interleave G1 addr calc with nothing, then G1 loads with G2-G4 addr calc
 
                     def make_loads(group):
                         ops = []
                         for c in group:
                             for j in range(VLEN):
                                 ops.append(("load", ("load", v_node_val[c] + j, elem_addrs[c][j])))
+                        return ops
+
+                    def make_addr_calc(group):
+                        ops = []
+                        for c in group:
+                            for j in range(VLEN):
+                                ops.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
                         return ops
 
                     def make_hash(group):
@@ -401,13 +408,30 @@ class KernelBuilder:
                                     vi += 1
                         return result
 
-                    # --- ALL ADDRESS CALCS ---
-                    for c in range(N_CHUNKS):
-                        for j in range(VLEN):
-                            body.append(("alu", ("+", elem_addrs[c][j], self.scratch["forest_values_p"], v_idx[c] + j)))
+                    def interleave_load_alu(loads, alus):
+                        """Interleave LOAD ops with ALU ops (2 LOAD + 12 ALU per cycle)"""
+                        result = []
+                        li, ai = 0, 0
+                        while li < len(loads) or ai < len(alus):
+                            for _ in range(2):
+                                if li < len(loads):
+                                    result.append(loads[li])
+                                    li += 1
+                            for _ in range(12):
+                                if ai < len(alus):
+                                    result.append(alus[ai])
+                                    ai += 1
+                        return result
 
-                    # --- G1: loads + XOR ---
-                    body.extend(make_loads(G1))
+                    # --- G1 ADDRESS CALCS (must complete before G1 loads) ---
+                    body.extend(make_addr_calc(G1))
+
+                    # --- G1 LOADS || G2-G4 ADDRESS CALCS (interleaved) ---
+                    g1_loads = make_loads(G1)
+                    g234_addr = make_addr_calc(G2) + make_addr_calc(G3) + make_addr_calc(G4)
+                    body.extend(interleave_load_alu(g1_loads, g234_addr))
+
+                    # --- G1 XOR ---
                     for c in G1:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
