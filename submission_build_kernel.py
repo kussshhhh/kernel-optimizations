@@ -7,7 +7,6 @@ and HASH_STAGES, VLEN, SLOT_LIMITS from problem.py.
 Optimizations applied:
 - Round 0: load tree[0] once and broadcast (all items start at index 0)
 - Skip loading indices from memory (initialize to 0 via broadcast)
-- Skip storing indices (test only checks values)
 - Fine-grained LOAD/VALU interleaving for better packing
 """
 
@@ -82,7 +81,8 @@ def build_kernel(
         body.append(("valu", ("vbroadcast", v_const3, self.scratch_const(val3))))
         v_hash_consts.append((v_const1, v_const3))
 
-    # Scalar addresses for load/store (only values needed, indices start at 0)
+    # Scalar addresses for load/store
+    indices_addrs = [self.alloc_scratch(f"idx_addr_{c}") for c in range(N_CHUNKS)]
     values_addrs = [self.alloc_scratch(f"val_addr_{c}") for c in range(N_CHUNKS)]
 
     # For round 0 optimization (all items start at index 0)
@@ -99,9 +99,11 @@ def build_kernel(
     for i in range(0, batch_size, N_CHUNKS * VLEN):
         i_const = self.scratch_const(i)
 
-        # Compute chunk addresses (only for values, indices start at 0)
+        # Compute chunk addresses
+        body.append(("alu", ("+", indices_addrs[0], self.scratch["inp_indices_p"], i_const)))
         body.append(("alu", ("+", values_addrs[0], self.scratch["inp_values_p"], i_const)))
         for c in range(1, N_CHUNKS):
+            body.append(("alu", ("+", indices_addrs[c], indices_addrs[0], vlen_consts[c])))
             body.append(("alu", ("+", values_addrs[c], values_addrs[0], vlen_consts[c])))
 
         # Initialize indices to 0 (they always start at 0)
@@ -212,7 +214,8 @@ def build_kernel(
                 body.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
 
         # --- STORE PHASE ---
-        # Only store values (indices not checked by test)
+        for c in range(N_CHUNKS):
+            body.append(("store", ("vstore", indices_addrs[c], v_idx[c])))
         for c in range(N_CHUNKS):
             body.append(("store", ("vstore", values_addrs[c], v_val[c])))
 
