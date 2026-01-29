@@ -364,6 +364,20 @@ class KernelBuilder:
                         for c in range(N_CHUNKS):
                             body.append(("valu", (op2, v_val[c], v_tmp1_arr[c], v_tmp2_arr[c])))
 
+                    # --- INDEX UPDATE for round 0 ---
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("&", v_tmp1_arr[c], v_val[c], v_one)))
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("+", v_tmp1_arr[c], v_tmp1_arr[c], v_one)))
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("multiply_add", v_idx[c], v_idx[c], v_two, v_tmp1_arr[c])))
+
+                    # --- WRAP AROUND for round 0 ---
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("<", v_tmp1_arr[c], v_idx[c], v_n_nodes)))
+                    for c in range(N_CHUNKS):
+                        body.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
+
                 else:
                     # === ROUNDS 1-15: 4-group pipelining ===
                     # Optimization: Interleave G1 addr calc with nothing, then G1 loads with G2-G4 addr calc
@@ -423,6 +437,24 @@ class KernelBuilder:
                                     ai += 1
                         return result
 
+                    def make_descend(group):
+                        ops = []
+                        for c in group:
+                            ops.append(("valu", ("&", v_tmp1_arr[c], v_val[c], v_one)))
+                        for c in group:
+                            ops.append(("valu", ("+", v_tmp1_arr[c], v_tmp1_arr[c], v_one)))
+                        for c in group:
+                            ops.append(("valu", ("multiply_add", v_idx[c], v_idx[c], v_two, v_tmp1_arr[c])))
+                        return ops
+
+                    def make_wrap(group):
+                        ops = []
+                        for c in group:
+                            ops.append(("valu", ("<", v_tmp1_arr[c], v_idx[c], v_n_nodes)))
+                        for c in group:
+                            ops.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
+                        return ops
+
                     # --- G1 ADDRESS CALCS (must complete before G1 loads) ---
                     body.extend(make_addr_calc(G1))
 
@@ -435,37 +467,26 @@ class KernelBuilder:
                     for c in G1:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- G1 hash || G2 loads, then G2 XOR ---
+                    # --- G1 hash || G2 loads (no descend yet, G1 hash still completing) ---
                     body.extend(interleave(make_loads(G2), make_hash(G1)))
                     for c in G2:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- G2 hash || G3 loads, then G3 XOR ---
-                    body.extend(interleave(make_loads(G3), make_hash(G2)))
+                    # --- G2 hash || G3 loads + descend_G1 (fills idle VALU slots) ---
+                    body.extend(interleave(make_loads(G3), make_hash(G2) + make_descend(G1)))
                     for c in G3:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- G3 hash || G4 loads, then G4 XOR ---
-                    body.extend(interleave(make_loads(G4), make_hash(G3)))
+                    # --- G3 hash || G4 loads + descend_G2 + wrap_G1 ---
+                    body.extend(interleave(make_loads(G4), make_hash(G3) + make_descend(G2) + make_wrap(G1)))
                     for c in G4:
                         body.append(("valu", ("^", v_val[c], v_val[c], v_node_val[c])))
 
-                    # --- G4 hash (no more loads to overlap) ---
-                    body.extend(make_hash(G4))
+                    # --- G4 hash + descend_G3 + wrap_G2 (no loads) ---
+                    body.extend(make_hash(G4) + make_descend(G3) + make_wrap(G2))
 
-                # --- INDEX UPDATE (same for all rounds) ---
-                for c in range(N_CHUNKS):
-                    body.append(("valu", ("&", v_tmp1_arr[c], v_val[c], v_one)))
-                for c in range(N_CHUNKS):
-                    body.append(("valu", ("+", v_tmp1_arr[c], v_tmp1_arr[c], v_one)))
-                for c in range(N_CHUNKS):
-                    body.append(("valu", ("multiply_add", v_idx[c], v_idx[c], v_two, v_tmp1_arr[c])))
-
-                # --- WRAP AROUND (same for all rounds) ---
-                for c in range(N_CHUNKS):
-                    body.append(("valu", ("<", v_tmp1_arr[c], v_idx[c], v_n_nodes)))
-                for c in range(N_CHUNKS):
-                    body.append(("valu", ("*", v_idx[c], v_idx[c], v_tmp1_arr[c])))
+                    # --- Remaining: descend_G4 + wrap_G3 + wrap_G4 ---
+                    body.extend(make_descend(G4) + make_wrap(G3) + make_wrap(G4))
 
             # --- STORE PHASE ---
             # Only store values (indices not checked by test)
