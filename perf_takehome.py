@@ -300,7 +300,9 @@ class KernelBuilder:
             v_hash_consts.append((v_const1, v_const3))
 
         # Scalar addresses for both batches
+        indices_addrs_A = [self.alloc_scratch(f"idx_addrA_{c}") for c in range(N_CHUNKS)]
         values_addrs_A = [self.alloc_scratch(f"val_addrA_{c}") for c in range(N_CHUNKS)]
+        indices_addrs_B = [self.alloc_scratch(f"idx_addrB_{c}") for c in range(N_CHUNKS)]
         values_addrs_B = [self.alloc_scratch(f"val_addrB_{c}") for c in range(N_CHUNKS)]
 
         # For round 0 optimization
@@ -480,11 +482,15 @@ class KernelBuilder:
         i_const_B = self.scratch_const(N_CHUNKS * VLEN)
 
         body.append(("alu", ("+", values_addrs_A[0], self.scratch["inp_values_p"], i_const_A)))
+        body.append(("alu", ("+", indices_addrs_A[0], self.scratch["inp_indices_p"], i_const_A)))
         for c in range(1, N_CHUNKS):
             body.append(("alu", ("+", values_addrs_A[c], values_addrs_A[0], vlen_consts[c])))
+            body.append(("alu", ("+", indices_addrs_A[c], indices_addrs_A[0], vlen_consts[c])))
         body.append(("alu", ("+", values_addrs_B[0], self.scratch["inp_values_p"], i_const_B)))
+        body.append(("alu", ("+", indices_addrs_B[0], self.scratch["inp_indices_p"], i_const_B)))
         for c in range(1, N_CHUNKS):
             body.append(("alu", ("+", values_addrs_B[c], values_addrs_B[0], vlen_consts[c])))
+            body.append(("alu", ("+", indices_addrs_B[c], indices_addrs_B[0], vlen_consts[c])))
 
         for c in range(N_CHUNKS):
             body.append(("valu", ("vbroadcast", v_idx_A[c], zero_const)))
@@ -529,8 +535,10 @@ class KernelBuilder:
         # === STORE PHASE ===
         for c in range(N_CHUNKS):
             body.append(("store", ("vstore", values_addrs_A[c], v_val_A[c])))
+            body.append(("store", ("vstore", indices_addrs_A[c], v_idx_A[c])))
         for c in range(N_CHUNKS):
             body.append(("store", ("vstore", values_addrs_B[c], v_val_B[c])))
+            body.append(("store", ("vstore", indices_addrs_B[c], v_idx_B[c])))
 
         body_instrs = self.build_packed(body)
         self.instrs.extend(body_instrs)
